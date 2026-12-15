@@ -1,0 +1,14 @@
+# Packages needed to build the documentation (local builds and Read the Docs).
+# The documented packages are imported from source by docs/source/conf.py;
+# their heavy dependencies (ecco_v4_py, cartopy, ...) are mocked there.
+sphinx>=7
+sphinx_rtd_theme>=2
+myst-parser>=2
+sphinx-argparse>=0.4
+numpy
+xarray
+netCDF4
+matplotlib
+Pillow
+pyyaml
+requests

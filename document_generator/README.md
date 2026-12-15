@@ -1,80 +1,85 @@
-<h1 align="center">
-User instructions for the ECCO Document Generator 
-</h1>
+# ECCO Document Generator
 
-<br>
+Produces the **ECCO Dataset Catalog and Variable Compendium** (PDF) from ECCO NetCDF granules:
+attribute reference tables, example CDL listings, and a section per dataset with a table and a
+figure for every variable.
 
-Notes:
- - All local paths printed here are in reference to the location of the "/ECCO-Dataset-Production/document\_generator" directory on your local machine (see Setup Step 1) (i.e. "/Users/your\_user\_name/ECCO-Dataset-Production/document\_generator").
- - Where you see the "#" symbol in the text below, it represents a number that you must substitute according to the version of ECCO used to generate the granules you're documenting.  For example, for ECCO version 4 release 6, "ECCOv#-py" becomes "ECCOv4-py", and "V#r#" becomes "V4r6".
+The generator adapts to whatever granules it is given. The ECCO version, the grid types
+(native, lat-lon, 1D) and the example granules are all read from the granule files, so a
+typical run needs no configuration at all.
 
+Known data issues and the change log are in [`project_notes/known_issues_and_changes.pdf`](project_notes/known_issues_and_changes.pdf).
+Developer notes are in [`INTERNALS_GUIDE.md`](INTERNALS_GUIDE.md).
 
+## Setup
 
-<h2 align="left">
-Setup - Before running the main document generator scripts:
-</h2>
+1. Install a TeX distribution that provides `pdflatex` (TeX Live, MacTeX, or MiKTeX).
+2. From this directory, install the package (this also installs `ecco_v4_py` and the other dependencies):
 
-Step 1: If you haven't done so already, clone the "ECCO-Dataset-Production" git repo (the parent folder of this project) to your local machine (i.e. "https://github.com/ECCO-GROUP/ECCO-Dataset-Production").
+       pip install -e .
 
-Step 2: If you haven't done so already, clone the "ECCOv#-py" git repo to your local machine (i.e. "https://github.com/ECCO-GROUP/ECCOv4-py").  ***Once you have done this, immediately after "import sys" in the very first block of code in "/document\_generator/src/document\_generator/utils/cdf\_plotter.py", modify the argument of the first call to "sys.path.append()" to be the location of your cloned ECCOv#-py repo (i.e. sys.path.append('/Users/your\_user\_name/ECCOv4-py')).  These instructions are repeated at the top of that file (cdf\_plotter.py) in the first block of code***.
+   To use a local ECCOv4-py checkout instead of the released version, also run
+   `pip install -e /path/to/ECCOv4-py`.
+3. To download granules, add your NASA Earthdata login to `~/.netrc`:
 
-Step 3: If you haven't already, install the program "pdflatex" onto your local machine (installation instructions will vary depending on your operating system).
+       machine urs.earthdata.nasa.gov
+           login YOUR_USERNAME
+           password YOUR_PASSWORD
 
-Step 4: Make sure you've installed the following Python packages: 
-- pyyaml
-- xarray
-- requests
-- Pillow
-- matplotlib
-- cartopy
-- cmocean
-- xgcm
-- xmitgcm
-- pyresample
-- netCDF4
+## Usage
 
-Step 5: Modify the "config\_user.yaml" file ("/files\_general/resource\_files/config\_user\_ModifyMe/config\_user.yaml", further instructions provided within the file) to reflect:
- - the version ("V#r#") of ECCO used to generate the granules you're documenting (i.e. "V4r4", "V4r6", etc..)
- - the grid types (e.g. native, latlon, 1D) used by the granules you're documenting
- - example granules names - specify 1 for each grid type used by your granules
- - overwrite options ('url\_list\_overwrite\_switch', 'granule\_download\_overwrite\_switch', 'figure\_generation\_overwrite\_switch')
- - latex compilation options ('num\_pdflatex\_calls')
+    ecco-docgen all --granules-dir /path/to/granules
 
-Step 6: If necessary (i.e. if this is your first time running the code for a given ECCO version, or if you'd like to generate a new "granules\_to\_download.txt" file (see Setup Step 8) (possible when "url\_list\_overwrite\_switch" is set to "True" in "config\_user.yaml")), run "step0\_generate\_preliminary\_file\_tree.py".  This generates the granule directory structure you'll need if using your own granules (no overwriting occurs if the structure already exists) (see Setup Step 7), along with optionally creating a fresh version of "granules\_to\_download.txt", with the old one being renamed according to current UTC time. 
+This builds every LaTeX fragment and figure, then compiles the PDF. The granules can be in any
+directory layout; their filenames identify the version, grid type, and product. The PDF is written to
+`files_general/compendium_compilation_output_files/ECCO_<version>_Dataset_Catalog_and_Variable_Compendium.pdf`.
 
-Step 7 (if using any granules already present on your machine): To document local granules, either create symbolic links to them (recommended) in, or move them into, the following directories, according to their type (grid type and content type (i.e. variable vs coordinate)):
- - native coordinate (ie geometry) granule directory: files\_general/resource\_files/version\_specific/V#r#/output\_and\_granules/granules/coordinate\_granules/granules\_native/  
- - latlon coordinate (ie geometry) granule directory: files\_general/resource\_files/version\_specific/V#r#/output\_and\_granules/granules/coordinate\_granules/granules\_latlon/  
- - native variable granules directory: files\_general/resource\_files/version\_specific/V#r#/output\_and\_granules/granules/variable\_granules/granules\_native/
- - latlon variable granules directory: files\_general/resource\_files/version\_specific/V#r#/output\_and\_granules/granules/variable\_granules/granules\_latlon/
- - 1D variable granules directory: files\_general/resource\_files/version\_specific/V#r#/output\_and\_granules/granules/variable\_granules/granules\_1D/
+Without `--granules-dir`, the version's workspace directory is used:
+`files_general/resource_files/version_specific/<version>/output_and_granules/granules/`.
 
-Step 8 (if downloading any granules for the compendium): To prepare to download granules for the compendium, edit the file "granules\_to\_download.txt" by specifying the urls of the remotely hosted granules to download (further instructions provided in the file; full file path: "/files\_general/resource\_files/version\_specific/V#r#/input\_and\_templates/granules\_to\_download/granules\_to\_download.txt"). 
+### Steps
 
- 
-<br>
-<br>
+| Command | What it does |
+|---|---|
+| `ecco-docgen init --version V4r6` | Creates the workspace for a version and a `granules_to_download.txt` to fill with URLs |
+| `ecco-docgen download` | Downloads every URL in `granules_to_download.txt` into the workspace |
+| `ecco-docgen build` | Writes the LaTeX fragments and figures |
+| `ecco-docgen compile` | Runs `pdflatex` to produce the PDF |
+| `ecco-docgen all` | `build` followed by `compile` |
+| `ecco-docgen check` | Compares the attributes in the granules with the approved attribute lists |
 
-<h2 align="left">
-Running the main scripts:
-</h2>
+Useful options (`ecco-docgen --help` lists them all):
 
-<h5>
-(Note: these steps assume you're in the "/ECCO-Dataset-Production/document_generator" directory):
-</h5>
+- `--grid-types native latlon` documents only these grid types.
+- `--reuse-figures` keeps existing figures instead of regenerating them (faster re-runs).
+- `--version V4r6` sets the version explicitly. This is needed only when it cannot be detected.
+- `-v` shows debug messages.
 
----
+`python -m document_generator.cli` works in place of `ecco-docgen`. The old
+`src/document_generator/apps/step*.py` scripts still work and call the same steps.
 
-Step 0: If documenting a specific version (V#r#) of ECCO for the first time, wanting to re-create the granule directory structure (no overwriting will occur if the stucture already exists), or wanting a fresh copy of "granules\_to\_download.txt" to edit (with the prevoius version being automatically renamed according to current UTC time, which preserves it and prevents it from being used (only "granules\_to\_download.txt" is used)), execute:
- - python src/document\_generator/apps/step0\_generate\_preliminary\_file\_tree.py
+### Optional configuration
 
-Step 1: If needed, download granules (note that this script reads only the file "granules\_to\_download.txt", and not any renamed versions) via:
- - python src/document\_generator/apps/step1\_download\_granules.py
+`files_general/resource_files/config_user_ModifyMe/config_user.yaml` holds optional overrides
+(version, grid types, example granules, overwrite behaviour, number of pdflatex passes). Command-line
+options take precedence over this file, and the file takes precedence over auto-detection.
 
-Step 2: Generate the compendium components via:
- - python src/document\_generator/apps/step2\_generate\_compendium\_sub\_components.py
+## Inputs for a new ECCO release
 
-Step 3: Compile the compendium via:
- - python src/document\_generator/apps/step3\_compile\_compendium.py
+Each release has its own folder: `files_general/resource_files/version_specific/<version>/input_and_templates/json/`.
 
-The compendium should then be found here: "/files\_general/compendium\_compilation\_output\_files/ECCO\_Dataset\_Catalog\_and\_Variable\_Compendium.pdf"
+- `attribute_files/global_attributes.json` and `attribute_files/variable_attributes.json` hold the
+  approved attributes and their descriptions. They may contain simple LaTeX markup:
+  `\textbf{}`, `\texttt{}`, `\emph{}`, `\textit{}`, `\url{}`.
+- `groupings_variables/groupings_for_{native,latlon,1D}_datasets.json` hold one entry per dataset. The
+  `filename` key must equal the product name at the start of the granule filename (e.g.
+  `OCEAN_TEMPERATURE_SALINITY`). `name` and `frequency` (e.g. `AVG_DAY, AVG_MON, SNAP` or
+  `TIME-INVARIANT`) are used to write the dataset's introduction. An optional `comment` is added as a note.
+
+Granules that match no grouping entry, and attributes missing from the approved lists, are reported
+as warnings during `build`.
+
+## Tests
+
+    pip install -e '.[dev]'
+    pytest

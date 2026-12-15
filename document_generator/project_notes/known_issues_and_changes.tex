@@ -1,0 +1,275 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{longtable,booktabs,array}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue]{hyperref}
+\usepackage{url}
+\newcommand{\pth}[1]{{\small\path{#1}}}
+\setlist{nosep,leftmargin=1.5em}
+\emergencystretch=3em
+\tolerance=2000
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\status}[1]{\textbf{Status:} #1}
+\newcommand{\issue}[2]{\subsection*{#1\quad #2}\addcontentsline{toc}{subsection}{#1\quad #2}}
+
+\title{ECCO Document Generator\\[0.3em]\large Known Issues and Change Log}
+\author{Maintainer: Bruce Laughlin}
+\date{Living document --- last updated 2026-12-15 (rev.~2)}
+
+\begin{document}
+\maketitle
+
+\noindent This document records (A) problems in ECCO granule metadata and
+version-specific inputs that need a decision or fix from the ECCO team,
+(B) defects in the document generator code, and (C) a dated log of
+changes. Cite items by ID (e.g.\ \textbf{D-1}). IDs are permanent; resolved
+items are marked resolved rather than removed.
+
+\medskip
+\noindent\textbf{Reference granule set.} Unless stated otherwise, data
+findings were verified against the 41 unmodified V4r6 granules in
+\pth{version_specific/V4r6/output_and_granules/granules_testing_dirs/V4r6_granules}
+(1992-01 monthly means, native and lat-lon, plus both GRID\_GEOMETRY files).
+Other local granule sets were excluded because they were edited locally with
+\code{ncatted} for testing.
+
+\tableofcontents
+
+%==========================================================================
+\section{Issues for the ECCO team (granule metadata and inputs)}
+
+\issue{D-1}{Carriage-return characters in place of \code{\textbackslash rho} in variable comments}
+Nine \code{comment} attributes contain a literal carriage return (ASCII 13)
+where the LaTeX command \code{\textbackslash rho} was intended. The text
+reads \code{\$g <CR>ho dz\^{}*\$} instead of \code{\$g \textbackslash rho dz\^{}*\$}.
+This is likely caused by \code{"\textbackslash r"} being interpreted as an
+escape sequence in the code that writes the metadata.
+\begin{itemize}
+  \item \code{OCEAN\_TEMPERATURE\_SALINITY} (native, lat-lon): \code{THETA}
+  \item \code{OCEAN\_DENS\_STRAT\_PRESS} (native, lat-lon): \code{DRHODR}
+  \item \code{OCEAN\_BOTTOM\_PRESSURE} (native, lat-lon): \code{OBP}, \code{OBPGMAP}; (native only): \code{PHIBOT}
+\end{itemize}
+\textbf{Effect:} the compendium prints ``\code{-g ho\_\{0\} z}''.
+\textbf{Request:} fix the escaping in the metadata-generation code.\\
+\status{Open --- to raise with team.}
+
+\issue{D-2}{\code{botTAUE}/\code{botTAUN} have almost no metadata (lat-lon surface stress)}
+In \code{OCEAN\_AND\_ICE\_SURFACE\_STRESS\_\ldots\_latlon\_0p50deg.nc}, the
+variables \code{botTAUE} and \code{botTAUN} carry only \code{\_FillValue},
+\code{valid\_min} and \code{valid\_max}. They lack \code{long\_name},
+\code{units}, \code{standard\_name}, \code{coverage\_content\_type} and
+\code{comment}. The sibling variables (\code{oceTAUE}, \code{EXFtaue}, \ldots)
+have all of these. The native granule uses \code{botTauX}/\code{botTauY},
+a different capitalisation convention.\\
+\textbf{Effect:} these variables are missing or described incorrectly in the
+compendium (see C-5).
+\textbf{Request:} add the missing attributes, and confirm the intended
+variable names.\\
+\status{Open --- to raise with team.}
+
+\issue{D-3}{Grid-geometry variables missing \code{coverage\_content\_type}; duplicate long names}
+In \code{GRID\_GEOMETRY\_ECCO\_V4r6\_native\_llc0090.nc}, \code{dxV},
+\code{dxF}, \code{dyU}, \code{dyF}, \code{rSurfC} and \code{rLowC} have no
+\code{coverage\_content\_type}. In addition, \code{dxV} and \code{dxF} share
+the identical \code{long\_name} ``cell x size'', which does not distinguish
+them.\\
+\status{Open --- to raise with team.}
+
+\issue{D-4}{Non-standard attribute \code{coordinate} (singular)}
+In every native granule, \code{XC}, \code{YC}, \code{XG}, \code{YG} (and many
+grid-geometry variables) carry an attribute named \code{coordinate}. CF
+defines \code{coordinates} (plural). Many of these variables carry both.
+\textbf{Request:} confirm whether \code{coordinate} is intentional.\\
+\status{Open --- to raise with team.}
+
+\issue{D-5}{Attributes present in granules but absent from the approved attribute lists}
+The compendium's attribute reference tables include only attributes listed in
+\code{global\_attributes.json} and \code{variable\_attributes.json}. The
+following appear in V4r6 granules but are not listed, so they are silently
+left out of the tables:
+\begin{itemize}
+  \item Global (all 41 files): \code{author}, \code{coordinates},
+        \code{coordinates\_note}, \code{identifier\_product\_doi},
+        \code{identifier\_product\_doi\_authority}, \code{product\_name},
+        \code{project\_summary}
+  \item Variable: \code{calendar}, \code{coordinate} (see D-4),
+        \code{direction}, \code{mask\_variable}, \code{swap\_dim}
+\end{itemize}
+\textbf{Request:} for each attribute, either add a definition to the
+approved list or remove it from the granules.\\
+\status{Open --- to raise with team.}
+
+\issue{D-6}{Approved-list entries never used in V4r6 granules}
+These entries in the approved lists appear in none of the V4r6 reference
+granules:
+\begin{itemize}
+  \item Global: \code{contributor\_name}, \code{contributor\_role},
+        \code{GranuleID}, \code{netcdf\_version\_id}, \code{spatial\_resolution},
+        \code{start\_time}, \code{stop\_time}
+  \item Variable: \code{add\_offset}, \code{depth}, \code{flag\_mappings},
+        \code{flag\_masks}, \code{flag\_values}, \code{grid\_mapping},
+        \code{height}, \code{references}, \code{scale\_factor}, \code{source},
+        \code{time\_offset}
+\end{itemize}
+These entries never show up in the tables, so nothing is wrong in the
+output. \textbf{Request:} confirm whether the lists should be pruned for V4r6
+or kept as a general reference.
+Note: \code{netcdf\_version\_id} also has a trailing space in the JSON; see D-8.\\
+\status{Open --- to raise with team.}
+
+\issue{D-7}{Dataset groupings list fields not present in granules}
+\code{groupings\_for\_\{native,latlon\}\_datasets.json} entry
+\code{OCEAN\_BOTTOM\_PRESSURE} lists fields \code{OBPAnoma} and
+\code{OBPGMAPA}, which are not in the corresponding V4r6 granules. All other
+groupings match their granules exactly (apart from the declared
+\code{WVELMASS}$\to$\code{WVEL} rename).
+\textbf{Request:} confirm whether these fields were dropped from V4r6, or are
+expected to appear.\\
+\status{Open --- to raise with team.}
+
+\issue{D-8}{Trailing space in an approved attribute name}
+The approved global attribute list (\code{global\_attributes.json}, record 37)
+names the attribute \code{"netcdf\_version\_id "}, with a trailing space. An
+attribute name with a trailing space can never match the attribute in a
+granule, so if \code{netcdf\_version\_id} were ever added to the granules it
+would still be left out of the compendium's global-attribute table. This is the
+only stray whitespace in the V4r6 attribute and groupings JSON files.
+\textbf{Request:} remove the trailing space.\\
+\status{Open --- to raise with team. (Recorded first as C-15.)}
+
+%==========================================================================
+\section{Document generator code defects}
+
+All items below were reproduced on 2026-12-15 by running Steps~2--3 on the
+current code (baseline output: 78-page PDF), unless marked otherwise.
+
+\issue{C-1}{CDL description blocks alter attribute values}
+\code{cdf\_extract.extract\_field\_info} replaces every \code{\_} in an
+attribute value with a space, and every \code{:} with \code{ =}. The PDF shows
+\code{standard\_name = sea water salinity} (should be
+\code{sea\_water\_salinity}) and \code{units = degree C} (should be
+\code{degree\_C}). Any value containing a colon (URLs, timestamps) is also
+corrupted.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} CDL lines are now built directly from the attribute names and values (\code{cdf\_extract.cdl\_lines}); values are printed exactly as stored.
+
+\issue{C-2}{LaTeX markup in the attribute JSON is corrupted}
+\code{tab\_char: \textbackslash t} in \code{config\_static.yaml} is read by
+YAML as the two characters backslash and \code{t}, not a tab. The cleaning
+function therefore rewrites every \code{\textbackslash t} in the input. As a
+result, \code{\textbackslash textbf\{Do not\}} in \code{variable\_attributes.json}
+is printed as ``\code{extbf\{Do not\}}''. Any JSON markup the cleaner does
+not recognise is escaped as well.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} \code{tab\_char} is now quoted so YAML yields a real tab. A new single-pass escaper keeps the JSON markup (\code{\textbackslash textbf}, \code{\textbackslash texttt}, \code{\textbackslash url}, \ldots) intact.
+
+\issue{C-3}{Every plot title says ``(Daily Mean)''}
+The title suffix is hardcoded in four places in \code{cdf\_plotter.py}. All 39
+V4r6 variable granules are monthly (\code{time\_coverage\_resolution = P1M}).\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} The title suffix now comes from the granule filename (\code{mon\_mean} gives ``Monthly Mean'', \code{day\_mean} ``Daily Mean'', \code{snap} ``Snapshot''), configurable via \code{plot\_title\_time\_labels}.
+
+\issue{C-4}{Colormap rules mostly never apply}
+\code{cal\_cmin\_cmax} receives the variable name (e.g.\ \code{THETA}) but
+tests for product-name fragments. Of nine rules, six (\code{STRESS},
+\code{BOLUS}, \code{TEMP\_SALINITY}, \code{MIXED\_LAYER},
+\code{SEA\_ICE\_CONC}, \code{DENS\_STRAT}) can never match. Only 12 of 138
+V4r6 variables get a special colormap; all others use \code{jet}. The
+original code took the product short name from \code{metadata\_link}, but in
+V4r6 that attribute now holds a DOI URL.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Rules moved to \code{plot\_colormap\_rules} in the static config and matched against the product short name from the filename (optionally restricted to named variables). Temperature/salinity, mixed layer, sea-ice concentration and stratification now get their intended colormaps.
+
+\issue{C-5}{Overview tables silently drop or misalign variables lacking \code{long\_name}}
+\code{get\_variable\_names\_in\_dataset} skips the long name when it is
+missing, so the long-name list ends up shorter than the name and unit lists.
+\code{fieldTable} then catches the resulting \code{IndexError} and prints
+nothing for that row. For the lat-lon surface-stress dataset (D-2),
+\code{botTAUE} and \code{botTAUN} vanish from the overview table. If such a
+variable were not last, the descriptions after it would shift onto the wrong
+variables.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Every variable now gets a row; a missing \code{long\_name} shows as N/A and is reported as a warning.
+
+\issue{C-6}{Table labels contain the full dataset printout}
+\code{fieldTable} builds its \code{\textbackslash label} from the
+\code{xarray.Dataset} object, not its name. This writes a multi-line printout
+into every overview-table label.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Labels are now built from grid, granule type, dataset and variable names, and are unique (no multiply-defined-label warnings).
+
+\issue{C-7}{Including the 1D grid type breaks compilation}
+Step~2 appends \code{\textbackslash input\{1D\_coords\_table.tex\}} to the main
+document, but no 1D coordinate table is ever generated. With
+\code{-halt-on-error}, pdflatex stops on the missing file (reproduced in
+isolation).\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} The main document now gets \code{\textbackslash input} lines only for sections that are actually generated. A 1D-only build was verified.
+
+\issue{C-8}{Step~2 crashes on an empty grid directory}
+If \code{granules\_1D/} exists (Step~0 creates it) but is empty, and
+\code{example\_granule\_1D} is blank, Step~2 fails with
+\code{AttributeError: 'NoneType' object has no attribute 'format'}.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Grid types are now determined from the granules present; empty directories are ignored, and an empty granules directory gives a clear error message.
+
+\issue{C-9}{Step~3 depends on the working directory, and always reports success}
+\code{\textbackslash graphicspath} in the main template is relative to the
+directory pdflatex is launched from. Run from \code{document\_generator/}, all
+logos are missing and the compile fails. Errors are printed, but the script
+exits normally, so a failed build looks successful.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} pdflatex now runs from the main \code{.tex} directory, with logos and figures on \code{TEXINPUTS}. A failed compile prints the LaTeX error and exits with status 1.
+
+\issue{C-10}{Hardcoded ECCOv4-py path}
+\code{cdf\_plotter.py} calls \code{sys.path.append('/Users/brucel/ECCOv4-py')}.
+\code{ecco\_v4\_py} is installable from PyPI (v1.8.1), and
+\code{pyproject.toml} already lists it as a dependency.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} \code{sys.path} hack removed; \code{ecco\_v4\_py} is an ordinary dependency (pip, or \code{pip install -e} for a local checkout).
+
+\issue{C-11}{Diagnostic script \code{check\_attrs.py} does not run}
+Run as a script, it fails with \code{ModuleNotFoundError: No module named 'src'}.
+Code reading also found other defects (path never filled in with the version,
+set logic, a flag never reset); these have not yet been reproduced.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Rewritten as \code{ecco-docgen check}; the old script is a wrapper around it.
+
+\issue{C-12}{Unused functions, some referencing undefined names}
+\code{global\_attrs\_for\_ECCOnetCDF} and \code{plot\_datasetPicEg} reference
+undefined variables (pyflakes). Eight further functions have no callers.\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Removed, along with eight other unused functions.
+
+\issue{C-13}{Matplotlib LaTeX mode left enabled globally}
+\code{get\_word\_width} sets \code{text.usetex=True} and never resets it, so
+every later plot renders its text through LaTeX. This is a hidden side
+effect, and plots can fail on text that is not valid LaTeX. (An earlier claim
+that this badly slows plotting was measured and is \emph{withdrawn}: the
+difference is about 0.01\,s per plot.)\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} The text-measuring hyphenation hack was removed; long names in tables wrap via the LaTeX \code{seqsplit} package, and matplotlib settings are no longer changed globally.
+
+\issue{C-14}{Package entry points and dependencies are stale}
+\code{pyproject.toml} command-line entry points name modules that no longer
+exist. Most runtime dependencies are not declared (matplotlib, cartopy,
+cmocean, Pillow, pyyaml, netCDF4).\\
+\status{\textcolor{OliveGreen}{Resolved 2026-12-15.}} Entry point is now \code{ecco-docgen}; all runtime dependencies are declared.
+
+\issue{C-15}{Trailing space in an approved attribute name}
+\code{global\_attributes.json} lists \code{"netcdf\_version\_id "}, which can
+never match a granule attribute.\\
+\status{Moved to D-8: the file is supplied by the ECCO team, so this is a
+team input issue, not a code defect.}
+
+%==========================================================================
+\section{Change log}
+
+\begin{longtable}{@{}p{0.14\textwidth}p{0.82\textwidth}@{}}
+\toprule
+\textbf{Date} & \textbf{Change} \\ \midrule
+2026-12-15 & Document created. Full code review; baseline Steps~2--3 run on
+V4r6 test granules (78-page PDF, kept for comparison). Items D-1 to D-7 and
+C-1 to C-15 recorded. No code changes yet. \\
+2026-12-15 & Code defects C-1 to C-14 fixed. Generator restructured: single
+\code{ecco-docgen} command (\code{init}, \code{download}, \code{build}, \code{compile}, \code{all},
+\code{check}); ECCO version, grid types and example granules now detected from the granules, so
+\code{config\_user.yaml} is optional; granules may be in any directory layout (\code{-{}-granules-dir}).
+Groupings now match granules by exact product name. 29 unit tests added. Verified by full builds:
+V4r6, all 41 reference granules (442 pages, no errors); and a 1D-only build. \\
+2026-12-15 & C-15 reclassified as team input issue D-8 (\code{global\_attributes.json} is supplied by
+the ECCO team). The other team JSON inputs were checked; this is the only case of stray whitespace. \\
+\bottomrule
+\end{longtable}
+
+\end{document}

@@ -5,9 +5,6 @@
 # -------------------------------------------------------------------------------------------------------------------------------------
 
 
-negative_steps_to_variable_granules_dir: 2
-# This is the number of steps "up the file tree" to the "variable_granules" directory from any of the "variable_files_<grid_type>_dir" mapping pairs specified here
-
 granule_file_suffix: .nc
 
 url_grid_type_substrings:
@@ -16,6 +13,13 @@ url_grid_type_substrings:
   - _1D
 
 url_coordinate_substring: GRID_GEOMETRY
+
+# When no example granule is named in config_user.yaml, the first of these products found is used
+# for each grid type's example CDL table; otherwise the granule with the fewest data variables.
+example_granule_preferred_products:
+  - OCEAN_TEMPERATURE_SALINITY
+  - SEA_SURFACE_HEIGHT
+  - GLOBAL_MEAN_ATM_SURFACE_PRES
 
 granules_url_list_file_relative: files_general/resource_files/version_specific/{ecco_version_string}/input_and_templates/granules_to_download/granules_to_download.txt
 
@@ -103,18 +107,10 @@ example_table_first_latex_lines_1D:
 longtable_headers_footers: \hline \endfirsthead \endhead \endfoot \hline \endlastfoot
 
 # -----------------------------------------------------------------------------------------------------------------------------------
-compendium_compilation_runtime_message_string: |+
-  
-  Compiling the final latex document (if successful, will be found in the directory 'final_compendium_files')
-  
-  Note: 'pdflatex' is running in the background; if execution seems stalled, try typing "X" and pressing Enter. If this works, 
-  useful error messages should print to the screen.  Otherwise, terminate the process (e.g. type'ctrl + c' and hit 'return'), 
-  and look for error messages in the '__.log' file, which should be found in the 'final_compendium_files' directory.
-
-dummy_entry_to_set_number_of_blank_lines_at_the_end_of_the_above_message: blah
-# -----------------------------------------------------------------------------------------------------------------------------------
-
 final_compendium_files_dir: "files_general/compendium_compilation_output_files"
+compendium_pdf_name: "ECCO_{ecco_version_string}_Dataset_Catalog_and_Variable_Compendium"
+universal_figures_dir: "files_general/resource_files/universal_input/figures"
+output_figures_dir_relative: "files_general/resource_files/version_specific/{ecco_version_string}/output_and_granules/output/figures"
 compendium_tex_filepath: "files_general/resource_files/version_specific/{ecco_version_string}/input_and_templates/latex/ECCO_Dataset_Catalog_and_Variable_Compendium.tex"
 input_tex_dir_relative: "files_general/resource_files/version_specific/{ecco_version_string}/input_and_templates/latex"
 input_tex_filenames_conventions: "files_general/resource_files/version_specific/{ecco_version_string}/input_and_templates/latex/filenames_conventions.tex"
@@ -131,6 +127,8 @@ dataset_text_dict:
   time_resolution_single_text: ' at {frequency_string} time resolution.'
   time_resolution_multiple_text: ' at {frequency_string} time resolutions.'
   time_resolution_none_text: ' without a specified time resolution.'
+  time_resolution_invariant_text: ' (time-invariant).'
+  time_invariant_frequency_label: 'TIME-INVARIANT'
   frequency_dict:
     AVG_DAY: 'daily-average'
     AVG_MON: 'monthly-average'
@@ -168,8 +166,27 @@ example_tables_tex_file_lines_to_append:
 thumbnail_size: 512
 thumbnail_path_modifier_string: _thumbnail
 
-tab_char: \t
+# Must be double-quoted so YAML produces a real tab character.
+tab_char: "\t"
 tab_width_cm: 0.5
+
+# Plot title suffix, chosen by the time-averaging token in the granule filename (first match wins).
+plot_title_time_labels:
+  day_mean: Daily Mean
+  mon_mean: Monthly Mean
+  snap: Snapshot
+
+# Colormap rules, matched against the granule's product short name (e.g. OCEAN_TEMPERATURE_SALINITY); first match wins.
+# Optional keys: 'variables' (restrict the rule to these variable names), 'symmetric_factor' (centre the colour
+# axis on zero, scaled by this factor), 'limits' ([cmin, cmax]).  Colormap names are cmocean names or matplotlib names.
+plot_default_colormap: jet
+plot_colormap_rules:
+  - {match: [FW_FLUX, MOMENTUM_TEND], colormap: balance, symmetric_factor: 0.25}
+  - {match: [STRESS, FLUX, VEL, TEND, BOLUS], colormap: balance, symmetric_factor: 0.8}
+  - {match: [TEMPERATURE_SALINITY], colormap: thermal}
+  - {match: [MIXED_LAYER], colormap: deep, limits: [0, 250]}
+  - {match: [SEA_ICE_CONC], variables: [SIarea], colormap: ice, limits: [0, 1]}
+  - {match: [DENS_STRAT], colormap: dense}
 
 global_attribute_rowcolor: cyan!25
 variable_attribute_rowcolor: violet!25

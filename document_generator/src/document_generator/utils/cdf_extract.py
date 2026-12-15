@@ -1,973 +1,279 @@
-import re
-import os
+"""Turn NetCDF granules into LaTeX: CDL listings, overview tables, and per-variable tables."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
 import numpy as np
 import xarray as xr
-import json
-import subprocess
-from pathlib import Path
-import pathlib
-import sys
-import matplotlib.pyplot as plt
-base_dir = str(Path(__file__).parent.parent.parent.parent.resolve())
-sys.path.append(base_dir)
-import src.document_generator.utils.utils_general as utils_general
-import src.document_generator.utils.utils_json as utils_json
-import src.document_generator.utils.cdf_plotter as cdf_plotter
+
+from . import cdf_plotter, latex_text, utils_general, utils_json
+from .config import Settings
+
+log = logging.getLogger(__name__)
+
+MISSING = 'N/A'
 
 
-
-# ---------------------------------------------------------------------------
-# -------------------- Extracting CDL For Examples -------------------------
-# ---------------------------------------------------------------------------
-
-def fieldTable(config_dict_static: dict, dataset: xr.Dataset, is_coord: bool, grid_type: str) -> list:
-    """
-    Build a LaTeX ``longtable`` listing all coordinates and variables in a dataset.
-
-    Produces a two-section table: one section for coordinate variables and one
-    for data variables, each with columns for variable name, description, and
-    unit. Column widths are chosen dynamically based on the longest variable name.
-
-    :param config_dict_static: Configuration mapping passed to sanitization utilities.
-    :type config_dict_static: dict
-    :param dataset: The open NetCDF dataset to describe.
-    :type dataset: xr.Dataset
-    :param is_coord: Unused in the current implementation; reserved for future
-        filtering logic.
-    :type is_coord: bool
-    :param grid_type: Human-readable grid type string included in the table
-        caption, e.g. ``"native"`` or ``"latlon"``.
-    :type grid_type: str
-    :returns: LaTeX lines forming a complete ``longtable`` environment.
-    :rtype: list[str]
-    """
-
-    product_name = get_product_name(dataset)
-    datavar_shortname_list, datavar_longname_list, datavar_units_list = get_variable_names_in_dataset(dataset=dataset, isCoord=False)
-    coordvar_shortname_list, coordvar_longname_list, coordvar_units_list = get_variable_names_in_dataset(dataset=dataset, isCoord=True)
-
-    # NoTE: Bruce: THIS METHOD HAS A THRESHOLD, PAST WHICH IT ASSIGNS A FIXED LENGTH.  THAT'S WHY "ocean_column_thickness" is spilling into the next column!
-    # Compute column widths based on the longest variable name across both lists
-    a, b = table_cellSize(datavar_shortname_list + coordvar_shortname_list)
-
-    # ----------------------------------------------------------------------------------------------------------------------------------------
-    # ----------------------------------------------------------------------------------------------------------------------------------------
-    # Bruce - HACK CITY
-    # ----------------------------------------------------------------------------------------------------------------------------------------
-    # ----------------------------------------------------------------------------------------------------------------------------------------
-    coordvar_shortname_list_hyphenated = hyphenate_shortnames(coordvar_shortname_list)
-    datavar_shortname_list_hyphenated = hyphenate_shortnames(datavar_shortname_list)
-    # ----------------------------------------------------------------------------------------------------------------------------------------
-    # ----------------------------------------------------------------------------------------------------------------------------------------
-
-    latex_lines = []
-    latex_lines.append(r'\begin{longtable}{|m{' + str(a) + r'\textwidth}|m{' + str(b) + r'\textwidth}|m{0.12\textwidth}|}')
-    latex_lines.append(fr"\caption{{Coordinates and variables from {utils_general.sanitize(config_dict_static, product_name)} ({grid_type})}}")
-    latex_lines.append(fr'\label{{tab:table-{dataset}-fields}} \\ ')
-    latex_lines.append(r"\hline \endfirsthead \endhead \endfoot \hline \endlastfoot")
-
-    # --- Coordinates section ---
-    latex_lines.append(
-        r'\rowcolor{lightgray} \multicolumn{1}{|c|}{\textbf{Coordinates}} '
-        r'& \multicolumn{1}{|c|}{\textbf{Description of data coordinates}} '
-        r'& \multicolumn{1}{|c|}{\textbf{Unit}}\\ \hline'
-    )
-
-    for ij in np.arange(len(coordvar_shortname_list)):
-        latex_lines.append(
-            f'{utils_general.sanitize(config_dict_static, coordvar_shortname_list_hyphenated[ij])} &'
-            f'{utils_general.sanitize(config_dict_static, coordvar_longname_list[ij])} &'
-            rf'{utils_general.sanitize(config_dict_static, coordvar_units_list[ij])}  \\ \hline'
-        )
-
-    # --- Data variables section ---
-    latex_lines.append(
-        r'\rowcolor{lightgray} \multicolumn{1}{|c|}{\textbf{Variables}} '
-        r'& \multicolumn{1}{|c|}{\textbf{Description of data variables}} '
-        r'& \multicolumn{1}{|c|}{\textbf{Unit}}\\ \hline'
-    )
-
-    for ij in np.arange(len(datavar_shortname_list)):
-        try:
-            latex_lines.append(
-                f'{utils_general.sanitize(config_dict_static, datavar_shortname_list_hyphenated[ij])} &'
-                f'{utils_general.sanitize(config_dict_static, datavar_longname_list[ij])} &'
-                rf'{utils_general.sanitize(config_dict_static, datavar_units_list[ij])}  \\ \hline'
-            )
-        except Exception:
-            print("/// current file failing with long_name query at another point in code ////")
+def _esc(settings: Settings, text) -> str:
+    return latex_text.escape(text, settings.static['tab_width_cm'])
 
 
-    latex_lines.append(r'\end{longtable}')
-    latex_lines.append(r"")
-    return latex_lines
-
-
-def latex_example_netcdf(base_dir: str, config_dict_static: dict, config_dict_user: dict, grid_type: str) -> None:
-    """
-    Write a LaTeX ``longtable`` showing an example NetCDF file's CDL structure.
-
-    Opens the example granule for the given grid type (specified by name in the
-    config), then renders its dimensions, coordinate variables (with all
-    attributes), and non-coordinate data variables into a colour-coded longtable
-    and writes the result to the output ``.tex`` file path defined in the config.
-
-    Colour coding follows CDL convention:
-
-    - **YellowGreen** — dimension entries.
-    - **Apricot** — coordinate variable declarations and their attributes.
-
-    :param base_dir: Root directory of the project.
-    :type base_dir: str
-    :param config_dict_static: Configuration mapping. Expected keys include
-        ``'variable_files_{grid_type}_dir'``, ``'example_granule_{grid_type}'``,
-        ``'example_table_first_latex_lines_{grid_type}'``, and
-        ``'example_{grid_type}_table_tex_file'``.
-    :type config_dict_static: dict
-    :param grid_type: Grid type identifier, e.g. ``"native"``, ``"latlon"``,
-        or ``"1D"``.
-    :type grid_type: str
-    :returns: None
-    """
-    granule_directory = Path(base_dir) / config_dict_static[f"variable_files_{grid_type}_dir"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-
-    # Use the hardcoded example granule filename as requested by the project lead
-    example_granule = Path(granule_directory) / config_dict_user[f"example_granule_{grid_type}"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-
-    # Open without decoding so raw attribute values are preserved in the CDL output
-    dataset = xr.open_dataset(
-        example_granule,
-        decode_times=False, decode_cf=False,
-        decode_coords=False, decode_timedelta=False
-    )
-
-    latex_lines = []
-    latex_lines.append(r'\begin{longtable}{|p{\textwidth}|}')
-    latex_lines.extend(config_dict_static[f"example_table_first_latex_lines_{grid_type}"])
-    latex_lines.append(r'\noindent granule: \hfill ' + utils_general.sanitize(config_dict_static, f'{config_dict_user[f"example_granule_{grid_type}"].format(ecco_version_string=config_dict_user["ecco_version_string"])}') + r'\hfill\null \\')
-    latex_lines.append(r'\hline')
-    latex_lines.append(r'dimensions: \\')
-    latex_lines.append(r'\hline')
-
-    # --- Dimensions block (highlighted in yellow-green) ---
-    for dimension_name in dataset.sizes:
-        num_tabs = 1
-        latex_lines.append(r'\rowcolor{YellowGreen}')
-        latex_lines = utils_general.append_hanging_indentation_commands_cm_latex(config_dict_static, num_tabs, latex_lines)
-        latex_lines.append(
-            utils_general.sanitize_with_math(config_dict_static, f'{dimension_name} = {len(dataset[dimension_name])}') + "\\\\"
-        )
-
-    latex_lines.append(r'\hline')
-    latex_lines.append(r'coordinates: \\')
-    latex_lines.append(r'\hline')
-
-    # --- Coordinates block (highlighted in apricot) ---
-    for coord_name in dataset.coords:
-        coord = dataset[coord_name]
-        coord_dt = str(coord.dtype)
-        coord_dims = ', '.join([str(x) for x in coord.dims])
-
-        num_tabs = 1
-        latex_lines.append(r'\rowcolor{Apricot}')
-        latex_lines = utils_general.append_hanging_indentation_commands_cm_latex(config_dict_static, num_tabs, latex_lines)
-        latex_lines.append(
-            utils_general.sanitize_with_math(
-                config_dict_static,
-                f'{config_dict_static["tab_char"] * num_tabs}{coord_dt} {coord.name} ({coord_dims})'
-            ) + "\\\\"
-        )
-        # Indent each attribute one level deeper than the variable declaration
-        num_tabs += 1
-        for coord_attr in coord.attrs:
-            latex_lines.append(r'\rowcolor{Apricot}')
-            latex_lines = utils_general.append_hanging_indentation_commands_cm_latex(config_dict_static, num_tabs, latex_lines)
-            latex_lines.append(
-                utils_general.sanitize_with_math(
-                    config_dict_static,
-                    f'{config_dict_static["tab_char"] * num_tabs}{coord.name}:{coord_attr} = "{coord.attrs[coord_attr]}"'
-                ) + "\\\\"
-            )
-
-    # Separate data vars by coverage_content_type into true data variables
-    # and those that are coordinate-typed but stored in data_vars
-    coords = []     # variables flagged as coordinates within data_vars
-    data_vars = []  # true scientific data variables
-
-    latex_lines.append(r'\hline')
-    latex_lines.append(r'data variables: \\')
-    latex_lines.append(r'\hline')
-
-    for datavar_name in dataset.data_vars:
-        if dataset[datavar_name].attrs['coverage_content_type'] == 'coordinate':
-            coords.append(dataset[datavar_name])
-        else:
-            data_vars.append(dataset[datavar_name])
-
-    # Note: coordinate-typed data_vars are intentionally not rendered here.
-    # See the commented-out block in the original source for context.
-
-    for datavar in data_vars:
-        datavar_dt = str(datavar.dtype)
-        datavar_dims = ', '.join([str(x) for x in datavar.dims])
-
-        num_tabs = 1
-        latex_lines = utils_general.append_hanging_indentation_commands_cm_latex(config_dict_static, num_tabs, latex_lines)
-        latex_lines.append(
-            utils_general.sanitize_with_math(
-                config_dict_static,
-                f'{config_dict_static["tab_char"] * num_tabs}{datavar_dt} {datavar.name} ({datavar_dims})'
-            ) + "\\\\"
-        )
-        num_tabs += 1
-        for datavar_attr in datavar.attrs:
-            latex_lines = utils_general.append_hanging_indentation_commands_cm_latex(config_dict_static, num_tabs, latex_lines)
-            latex_lines.append(
-                utils_general.sanitize_with_math(
-                    config_dict_static,
-                    f'{config_dict_static["tab_char"] * num_tabs}{datavar.name}:{datavar_attr} = "{datavar.attrs[datavar_attr]}"'
-                ) + "\\\\"
-            )
-
-    latex_lines.append(r'\end{longtable}')
-
-    latex_output_file = Path(base_dir) / config_dict_static[f"example_{grid_type}_table_tex_file"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-    Path(latex_output_file).parent.mkdir(parents=True, exist_ok=True)
-    with open(latex_output_file, 'w') as output_file:
-        output_file.write('\n'.join(latex_lines))
-
-
-    
-def append_to_filenames_conventions_file(base_dir: str, config_dict_static: dict, config_dict_user: dict, grid_type: str, example_granule: str | None = None) -> None:
-
-    if not example_granule:
-        granule_directory = Path(base_dir) / config_dict_static[f"variable_files_{grid_type}_dir"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-        example_granule = Path(granule_directory) / config_dict_user[f"example_granule_{grid_type}"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-
-    # Open without decoding so raw attribute values are preserved in the CDL output
-    dataset = xr.open_dataset(
-        example_granule,
-        decode_times=False, decode_cf=False,
-        decode_coords=False, decode_timedelta=False
-    )
-
-    with open((Path(base_dir) / config_dict_static["input_tex_filenames_conventions"].format(ecco_version_string=config_dict_user["ecco_version_string"])), 'a') as appending_file:
-        appending_file.write("\\par\n")
-        appending_file.write(fr"{utils_general.sanitize(config_dict_static, example_granule.stem)}" + "\n")
-        appending_file.write("\\begin{itemize}\n")
-        appending_file.write(fr"    \item {utils_general.sanitize(config_dict_static, dataset.attrs['summary'].split('. ')[0])}." + "\n")
-        appending_file.write("\\end{itemize}\n")
-
+def _esc_math(settings: Settings, text) -> str:
+    return latex_text.escape_preserving_math(text, settings.static['tab_width_cm'])
 
 
 # ---------------------------------------------------------------------------
-# -------------------- Extracting CDL For Datasets -------------------------
+# CDL rendering
 # ---------------------------------------------------------------------------
 
-def get_non_coordinate_vars(filename: str) -> list:
+def format_attr_value(value) -> str:
+    """Render an attribute value the way ``ncdump`` shows it (strings quoted, arrays comma-separated)."""
+    if isinstance(value, str):
+        return f'"{value}"'
+    if isinstance(value, (np.ndarray, list, tuple)):
+        return ', '.join(format_attr_value(v) for v in np.ravel(value))
+    if isinstance(value, (float, np.floating)):
+        return f'{value:g}'
+    return str(value)
+
+
+def cdl_lines(var: xr.DataArray) -> list:
+    """CDL declaration plus one line per attribute (alphabetical; ``comment`` omitted), unescaped."""
+    lines = [f"{var.dtype} {var.name}({', '.join(map(str, var.dims))})"]
+    for key in sorted(var.attrs, key=str.lower):
+        if key != 'comment':
+            lines.append(f"{var.name}:{key} = {format_attr_value(var.attrs[key])}")
+    return lines
+
+
+def classify_variables(ds: xr.Dataset, is_coord: bool) -> list:
+    """Names of the variables that get their own detail table, sorted.
+
+    Variable granules: data variables not flagged ``coverage_content_type = coordinate``.
+    Grid-geometry granules: all data variables except cell-bounds arrays.
     """
-    Return the non-coordinate data variables from a NetCDF file.
-
-    A variable is considered non-coordinate if its ``coverage_content_type``
-    attribute is **not** ``'coordinate'``. Results are sorted alphabetically
-    by variable name.
-
-    :param filename: Path to the NetCDF file.
-    :type filename: str
-    :returns: DataArrays for all non-coordinate variables, sorted by name.
-    :rtype: list[xr.DataArray]
-    """
-
-    dataset = xr.open_dataset(
-        filename,
-        decode_times=False, decode_coords=False,
-        decode_cf=False, decode_timedelta=False
-    )
-    non_coordinate = []
-
-    for var in dataset.data_vars:
-        try:
-            if dataset[var].attrs['coverage_content_type'] != 'coordinate':
-                non_coordinate.append(var)
-        except:
-            print("not sure why this try except clause was here, cdf_extract get_non_coordinate_vars")
-            continue
-    non_coordinate = sorted(non_coordinate)
-    data_array_list = [dataset[field] for field in non_coordinate]
-
-    return data_array_list
+    names = []
+    for name in ds.data_vars:
+        var = ds[name]
+        if is_coord:
+            if 'bnds' not in str(name):
+                names.append(str(name))
+        elif var.attrs.get('coverage_content_type') != 'coordinate':
+            names.append(str(name))
+    return sorted(names, key=str.lower)
 
 
-def get_coordinate_vars(filename: str) -> list:
-    """
-    Return the coordinate-typed data variables from a NetCDF file.
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
 
-    The logic for identifying coordinate variables differs between native and
-    lat-lon grids:
-
-    - **Native** — variables whose dimensions include ``'tile'`` and whose
-      name does not contain ``'bnds'``.
-    - **Lat-lon** — all data variables whose name does not contain ``'bnds'``.
-
-    .. note::
-        The heuristic for distinguishing native from lat-lon datasets checks
-        whether the string ``'native'`` appears in
-        ``dataset.attrs['product_name']``. Consider using an explicit config
-        flag for robustness.
-
-    :param filename: Path to the NetCDF file.
-    :type filename: str
-    :returns: DataArrays for all coordinate-typed variables found in the file.
-    :rtype: list[xr.DataArray]
-    """
-    dataset = xr.open_dataset(
-        filename,
-        decode_times=False, decode_coords=False,
-        decode_cf=False, decode_timedelta=False
-    )
-    coordinate = []
-
-    # Determine dataset type from product_name attribute
-    dataset_type = 'native' if 'native' in dataset.attrs['product_name'] else 'lat-lon'
-
-    if dataset_type == 'native':
-        # Native grids use LLC tiles; coordinate variables span the tile dimension
-        for var in dataset.data_vars:
-            var = dataset[var]
-            if 'tile' in var.dims and 'bnds' not in var.name:
-                coordinate.append(var)
-    else:
-        # Lat-lon grids: all data variables except bounds arrays are coordinates
-        for var in dataset.data_vars:
-            var = dataset[var]
-            if "bnds" not in var.name:
-                coordinate.append(var)
-
-    data_array_list = [dataset[field.name] for field in coordinate]
-    return data_array_list
+def _name_cell(settings: Settings, name: str) -> str:
+    # \seqsplit lets long identifiers wrap at any character instead of overflowing the column.
+    return rf'\seqsplit{{{_esc(settings, name)}}}'
 
 
-def extract_field_info(field: xr.DataArray) -> dict:
-    """
-    Extract metadata from a DataArray into a flat dict for table rendering.
+def field_table(settings: Settings, ds: xr.Dataset, title: str, grid_type: str, label: str) -> list:
+    """Overview longtable of a dataset's coordinates and data variables."""
+    def rows(names):
+        out = []
+        for name in names:
+            attrs = ds[name].attrs
+            long_name = attrs.get('long_name')
+            if long_name is None:
+                log.warning("%s: variable '%s' has no long_name attribute.", title, name)
+            out.append(f"{_name_cell(settings, name)} & {_esc(settings, long_name or MISSING)} & "
+                       rf"{_esc(settings, attrs.get('units', '--none--'))} \\ \hline")
+        return out
 
-    Builds a CDL-style description string from the variable's attributes (sorted
-    alphabetically, as per CDL convention), then packages it alongside the key
-    metadata fields needed to populate a LaTeX variable table.
-
-    .. note::
-        The CDL description is built via a chain of string substitutions using
-        the sentinel strings ``'-Coovi-Paul-Houndegnonto-'``, ``'Victory'``, and
-        ``'I will have a job soon'`` as temporary delimiters. These strings are
-        assumed to be absent from any real attribute values. They allow safe
-        handling of commas and trailing newlines without regex.
-
-    :param field: The data variable to describe.
-    :type field: xr.DataArray
-    :returns: Dictionary with keys ``'Variable Name'``, ``'Storage Type'``,
-        ``'Description'``, ``'Units'``, ``'CDL Description'``, and
-        ``'Comments'``.
-    :rtype: dict
-    """
-    name = str(field.name)
-    storageType = str(field.dtype)
-    dims = str(field.dims).replace("'", "")
-
-    # Format the CDL variable header: e.g. "float32 THETA(time, tile, k, j, i)"
-    if dims[-2] == ',':
-        dims = dims[:-2] + ')'
-    fieldHeader = storageType + ' ' + name + dims
-
-    # Build a sorted attribute dict using unique sentinel strings as key separators.
-    # Commas in attribute values are temporarily replaced to avoid confusion with CSV joins.
-    temp = {
-        name + '-Coovi-Paul-Houndegnonto-' + k: str(v).replace(',', 'I will have a job soon').replace('_', ' ')
-        for (k, v) in field.attrs.items()
-        if k != 'comment'
-    }
-    mykeys = sorted(list(temp.keys()))
-    temp = {i: temp[i] for i in mykeys}
-
-    # Mark the last attribute so we can append a trailing newline after it
-    Last_key = list(temp.keys())[-1]
-    temp[Last_key] = str(temp[Last_key]) + ' Victory'
-
-    # Convert the dict to a multi-line CDL string via a chain of replacements
-    stringTemp = str(temp)
-    stringTemp = stringTemp.replace('{', '')
-    stringTemp = stringTemp.replace('}', '')
-    stringTemp = stringTemp.replace("'", '')
-    stringTemp = stringTemp.replace('"', '')
-    stringTemp = stringTemp.replace(',', '\n')          # each attribute on its own line
-    stringTemp = stringTemp.replace('\n ', '\n')
-    stringTemp = stringTemp.replace(':', ' =')
-    stringTemp = stringTemp.replace('-Coovi-Paul-Houndegnonto-', ': ')  # restore "varname: attr"
-    stringTemp = stringTemp.replace("I will have a job soon", ',')       # restore commas in values
-    stringTemp = stringTemp.replace(' Victory', '\n')                    # final newline after last attr
-
-    # Indent the variable name itself with four spaces to match CDL convention
-    stringTemp = stringTemp.replace(name, f'    {name}')
-    stringTemp = fieldHeader + '\n' + stringTemp
-
-    data = dict()
-    data["Variable Name"] = name
-    data['Storage Type'] = storageType
-    dims = str(field.dims).replace("'", "")
-    data['Description'] = field.attrs.get('long_name', 'N/A')
-    data['Units'] = field.attrs.get('units', 'N/A')
-    data['CDL Description'] = stringTemp
-    data['Comments'] = field.attrs.get('comment', 'N/A')
-
-    return data
+    lines = [
+        r'\begin{longtable}{|m{0.22\textwidth}|m{0.54\textwidth}|>{\raggedright\arraybackslash}m{0.15\textwidth}|}',
+        rf'\caption{{Coordinates and variables from {_esc(settings, title)} ({grid_type})}}',
+        rf'\label{{{label}}} \\',
+        r'\hline \endfirsthead \hline \endhead \hline \endfoot \hline \endlastfoot',
+        r'\rowcolor{lightgray} \multicolumn{1}{|c|}{\textbf{Coordinates}} & '
+        r'\multicolumn{1}{|c|}{\textbf{Description of data coordinates}} & '
+        r'\multicolumn{1}{|c|}{\textbf{Unit}} \\ \hline',
+        *rows([str(c) for c in ds.coords]),
+        r'\rowcolor{lightgray} \multicolumn{1}{|c|}{\textbf{Variables}} & '
+        r'\multicolumn{1}{|c|}{\textbf{Description of data variables}} & '
+        r'\multicolumn{1}{|c|}{\textbf{Unit}} \\ \hline',
+        *rows([str(v) for v in ds.data_vars]),
+        r'\end{longtable}',
+        '',
+    ]
+    return lines
 
 
-def search_and_extract(
-    granule_filename_truncated_stem: str,
-    granule_directory: str,
-    is_coord: bool = False
-) -> tuple:
-    """
-    Find a NetCDF file by a stem substring and extract its variables.
+def variable_table(settings: Settings, var: xr.DataArray, title: str, grid_type: str, label: str) -> list:
+    """Four-column longtable for a single variable: header row, CDL block, comments."""
+    attrs = var.attrs
+    name = str(var.name)
+    long_name = str(attrs.get('long_name', MISSING))
+    cdl = [_esc(settings, line) for line in cdl_lines(var)]
+    cdl_block = (cdl[0] + r'\\' + ''.join(rf'\hspace*{{0.5cm}}{line}\\' for line in cdl[1:]))
 
-    Walks ``granule_directory`` recursively to find the first ``.nc`` file
-    whose name contains ``granule_filename_truncated_stem``, then returns
-    either the coordinate or non-coordinate variables depending on ``is_coord``.
-
-    :param granule_filename_truncated_stem: Substring to match against file
-        names (case-sensitive).
-    :type granule_filename_truncated_stem: str
-    :param granule_directory: Root directory to search recursively.
-    :type granule_directory: str
-    :param is_coord: If ``True``, return coordinate variables; if ``False``
-        (default), return non-coordinate data variables.
-    :type is_coord: bool
-    :returns: A 2-tuple of ``(data_array_list, dataset)`` where
-        ``data_array_list`` is a list of :class:`xr.DataArray` objects and
-        ``dataset`` is the open :class:`xr.Dataset` for the matched file.
-    :rtype: tuple[list[xr.DataArray], xr.Dataset]
-    :raises ValueError: If no ``.nc`` file containing the given stem is found
-        in the directory.
-    """
-    for root, dirs, files in os.walk(granule_directory):
-        for file in files:
-            if granule_filename_truncated_stem in file and file.endswith(".nc"):
-                filepath = Path(root) / file
-                if is_coord:
-                    data_array_list = get_coordinate_vars(filepath)
-                else:
-                    data_array_list = get_non_coordinate_vars(filepath)
-                dataset = xr.open_dataset(filepath)
-                return data_array_list, dataset
-        return None
-    
-    # NoTE: The error below triggers whenever a grouping is not found to have a corresponding granule.
-    # This is wrong - we must allow users to have any set of granule files
-
-    #raise ValueError(
-    #    f"No NetCDF file containing '{granule_filename_truncated_stem}' "
-    #    f"found in granule_directory '{granule_directory}'"
-    #)
-
-
-def data_var_table(
-    config_dict_static: dict,
-    field_name: str,
-    attrs: dict,
-    dataset_name: str,
-    grid_type: str
-) -> list:
-    """
-    Build a LaTeX ``longtable`` for a single data variable.
-
-    Creates a four-column table with a header row (storage type, variable name,
-    description, unit), a full-width CDL description block rendered in
-    typewriter font, and a full-width comments row.
-
-    :param config_dict_static: Configuration mapping passed to sanitization
-        utilities.
-    :type config_dict_static: dict
-    :param field_name: Short name of the variable, used in the caption and label.
-    :type field_name: str
-    :param attrs: Attribute dict as returned by :func:`extract_field_info`.
-        Expected keys: ``'Storage Type'``, ``'Variable Name'``,
-        ``'Description'``, ``'Units'``, ``'CDL Description'``, ``'Comments'``.
-    :type attrs: dict
-    :param dataset_name: Short name of the parent dataset, used in the caption
-        and label.
-    :type dataset_name: str
-    :param grid_type: Human-readable grid type included in the caption,
-        e.g. ``"native"``.
-    :type grid_type: str
-    :returns: LaTeX lines forming a complete ``longtable`` environment for this
-        variable.
-    :rtype: list[str]
-    """
-    dataset_name_formatted = utils_general.sanitize(config_dict_static, dataset_name)
-
-    storageType = utils_general.sanitize(config_dict_static, attrs["Storage Type"])
-    varName     = utils_general.sanitize(config_dict_static, attrs["Variable Name"])
-    description = utils_general.sanitize(config_dict_static, attrs["Description"])
-    unit        = utils_general.sanitize(config_dict_static, attrs["Units"])
-    #comment     = utils_general.sanitize_remove_dollar(config_dict_static, attrs["Comments"])
-    #comment     = utils_general.sanitize_with_math(config_dict_static, comment)
-    comment     = utils_general.sanitize_with_math(config_dict_static, attrs["Comments"])
-    ####comment     = utils_general.sanitize(config_dict_static, attrs["Comments"])
-
-    # CDL description may contain math; use the math-aware sanitizer
-    cdl_description = utils_general.sanitize_with_math(config_dict_static, attrs['CDL Description'])
-    cdl_description = cdl_description.replace(r'\\', '\'')
-    cdl_description = cdl_description.replace('\n', '\\\\\\\n')
-    cdl_description = cdl_description.replace('    ', r'\hspace*{0.5cm}')
-
-    # Choose column widths based on length of variable name
-    if len(varName) >= 29:
-        a = 0.44; b = 0.38
-    else:
-        a = 0.3;  b = 0.45
-
-    la = [
-        r'\begin{longtable}{|m{0.06\textwidth}|m{' + str(a) + r'\textwidth}|m{' + str(b) + r'\textwidth}|m{0.12\textwidth}|}',
-        fr"\caption{{{utils_general.sanitize(config_dict_static, field_name)} from {dataset_name_formatted} ({grid_type})}}"
-        fr'\label{{tab:table-{dataset_name}_{field_name}}} \\ ',
-        r'\hline \endhead \hline \endfoot',
+    full_width = r'p{\dimexpr0.88\textwidth+6\tabcolsep\relax}'
+    return [
+        r'\begin{longtable}{|m{0.11\textwidth}|m{0.22\textwidth}|m{0.41\textwidth}|>{\raggedright\arraybackslash}m{0.14\textwidth}|}',
+        rf'\caption{{{_esc(settings, name)} from {_esc(settings, title)} ({grid_type})}}',
+        rf'\label{{{label}}} \\',
+        r'\hline \endfirsthead \hline \endhead \hline \endfoot \hline \endlastfoot',
+        r'\rowcolor{lightgray} \textbf{Storage} & \textbf{Variable Name} & \textbf{Description} & \textbf{Unit} \\ \hline',
+        rf'{_esc(settings, var.dtype)} & {_name_cell(settings, name)} & '
+        rf'{_esc(settings, long_name[:1].upper() + long_name[1:])} & {_esc(settings, attrs.get("units", MISSING))} \\ \hline',
+        r'\multicolumn{4}{|c|}{\cellcolor{lightgray}\textbf{Common Data format Language (CDL) description}} \\ \hline',
+        rf'\multicolumn{{4}}{{|{full_width}|}}{{\raggedright\fontfamily{{lmtt}}\selectfont\footnotesize'
+        r'\vspace*{0.15cm}' + cdl_block + r'} \\ \hline',
+        r'\rowcolor{lightgray} \multicolumn{4}{|c|}{\textbf{Comments}} \\ \hline',
+        rf'\multicolumn{{4}}{{|{full_width}|}}{{\footnotesize ' + _esc_math(settings, attrs.get('comment', MISSING)) + r'} \\ \hline',
+        r'\end{longtable}',
+        '',
     ]
 
-    # Header row
-    la.append(r'\rowcolor{lightgray} \textbf{Storage Type} & \textbf{Variable Name} & \textbf{Description} & \textbf{Unit} \\ \hline')
-    la.append(rf'{storageType} & {varName} & {description.capitalize()} & {unit} \\ \hline')
 
-    # CDL description block — rendered in monospace font via \fontfamily{lmtt}
-    #la.append(r'\multicolumn{4}{|c|}{\cellcolor{lightgray}{\textbf{Description of the variable in Common Data language (CDL)}}} \\ \hline')
-    la.append(r'\multicolumn{4}{|c|}{\cellcolor{lightgray}{\textbf{Common Data format Language (CDL) description}}} \\ \hline')
-    la.append(
-        r'\multicolumn{4}{|c|}' +
-        r'{\fontfamily{lmtt}\selectfont{\makecell{\parbox{.95\textwidth}' +
-        r'{\vspace*{0.25cm} \footnotesize{' + rf'{cdl_description}' + r'}}}}} \\ \hline'
-    )
+def example_cdl_table(settings: Settings, grid_type: str) -> None:
+    """Write the CDL-style listing of the example granule for one grid type."""
+    path = settings.example_granules[grid_type]
+    ds = utils_general.open_granule(path, raw=True)
+    static = settings.static
+    tab = static['tab_char']
 
-    # Comments row
-    la.append(r'\rowcolor{lightgray} \multicolumn{4}{|c|}{\textbf{Comments}} \\ \hline')
-    la.append(r'\multicolumn{4}{|p{1\textwidth}|}{\footnotesize{' + rf'{{{comment}}}' + r'}} \\ \hline')
-    #la.append(r'\multicolumn{4}{|p{1\textwidth}|}{\footnotesize{' + rf'{{{comment.capitalize()}}}' + r'}} \\ \hline')
-    la.append(r'\end{longtable}')
-    la.append(r"")
+    def row(text: str, depth: int, colour: str | None = None) -> list:
+        out = [rf'\rowcolor{{{colour}}}'] if colour else []
+        out.append(rf"\hangindent={(depth + 1) * static['tab_width_cm']}cm\hangafter1")
+        out.append(_esc_math(settings, tab * depth + text) + r'\\')
+        return out
 
-    return la
-
-
-# ---------------------------------------------------------------------------
-# ----------------------------- Helper Functions ----------------------------
-# ---------------------------------------------------------------------------
-
-def get_product_name(dataset: xr.Dataset) -> str:
-    """
-    Extract the all-uppercase product name prefix from a dataset's ``product_name`` attribute.
-
-    Iterates over underscore-separated tokens in the ``product_name`` global
-    attribute and collects consecutive all-uppercase tokens, e.g.
-    ``"OCEAN_TEMPERATURE_SALINITY"`` from a longer product string.
-
-    :param dataset: An ECCO NetCDF dataset with a ``product_name`` global
-        attribute.
-    :type dataset: xr.Dataset
-    :returns: The uppercase product name prefix,
-        e.g. ``"OCEAN_TEMPERATURE_SALINITY"``.
-    :rtype: str
-    """
-    h = dataset.attrs['product_name'].split('_')
-    product_name = ''
-    for i in h:
-        if i.isupper():
-            product_name += i + '_'
-        else:
-            # First non-uppercase token marks the end of the product name prefix
-            product_name = product_name[:-1]
-            break
-    return product_name
-
-
-def get_variable_names_in_dataset(dataset: xr.Dataset, isCoord: bool = False) -> tuple:
-    """
-    Extract short names, long names, and units for either coordinates or data variables.
-
-    :param dataset: The dataset to inspect.
-    :type dataset: xr.Dataset
-    :param isCoord: If ``False`` (default), extract from ``dataset.data_vars``.
-        If ``True``, extract from ``dataset.coords``.
-    :type isCoord: bool
-    :returns: A 3-tuple of ``(shortnames_list, longnames_list, units_list)``
-        where each element is a list of strings. Units default to
-        ``'--none--'`` when the ``units`` attribute is absent.
-    :rtype: tuple[list[str], list[str], list[str]]
-    """
-    var_list = list(dataset.coords if isCoord else dataset.data_vars)
-    shortnames_list = []
-    longnames_list  = []
-    units_list      = []
-
-    for ij in np.arange(len(var_list)):
-        shortnames_list.append(var_list[ij])
-        try:
-            longnames_list.append(str(dataset[var_list[ij]].long_name).capitalize())
-        except Exception:
-            print("******** long_name missing in one or more granule variables  ********")
-            print("******** dataset var:")
-            print(dataset[var_list[ij]])
-            print("*********************************************************************")
-        if 'units' in dataset[var_list[ij]].attrs.keys():
-            units_list.append(dataset[var_list[ij]].units)
-        else:
-            units_list.append('--none--')
-
-    return shortnames_list, longnames_list, units_list
-
-
-def table_cellSize(field_var: list) -> tuple:
-    """
-    Compute proportional column widths for a LaTeX table based on variable name length.
-
-    Returns fractions of ``\\textwidth`` for the "Variable Name" column (``a``)
-    and the "Description" column (``b``), widening the name column if any name
-    exceeds 28 characters.
-
-    :param field_var: Variable (or coordinate) short names to consider.
-    :type field_var: list[str]
-    :returns: A 2-tuple ``(a, b)`` where ``a`` is the fraction of
-        ``\\textwidth`` for the variable name column and ``b`` is the fraction
-        for the description column.
-    :rtype: tuple[float, float]
-    """
-    maxVarlen = max(len(v) for v in field_var)
-
-    if maxVarlen >= 29:
-        a = 0.4;  b = 0.39
-    else:
-        a = 0.15; b = 0.64
-
-    return a, b
-
-
-def global_attrs_for_ECCOnetCDF(
-    jsonFileRef: str,
-    GlobalAttrsCollect: list,
-    tableCaption: str,
-    latexFilename: str,
-    saveTo: str
-) -> None:
-    """
-    Generate a LaTeX ``longtable`` describing selected global NetCDF attributes.
-
-    Reads a reference JSON file that maps attribute names to their type,
-    description, and source, then writes a table covering the requested
-    subset of attributes. Attributes not found in the reference are filled
-    with ``"TBD"``.
-
-    :param jsonFileRef: Path to the JSON reference file. Each key is an
-        attribute name; each value is a dict with ``'type'``, ``'description'``,
-        and ``'sourc'`` keys.
-    :type jsonFileRef: str
-    :param GlobalAttrsCollect: Ordered list of attribute names to include in
-        the table.
-    :type GlobalAttrsCollect: list[str]
-    :param tableCaption: LaTeX caption string for the generated table.
-    :type tableCaption: str
-    :param latexFilename: Filename of the output ``.tex`` file (without
-        directory prefix).
-    :type latexFilename: str
-    :param saveTo: Directory path where the output file should be written.
-    :type saveTo: str
-    :returns: None
-    """
-    GlobAttrsFilledECCO = {}
-
-    with open(jsonFileRef, 'r') as json_file:
-        data = json.load(json_file)
-
-    AttrsRef = list(data.keys())
-
-    # Build the ordered attribute dict, inserting "TBD" for any unknown attributes
-    for itk in GlobalAttrsCollect:
-        if itk in AttrsRef:
-            GlobAttrsFilledECCO.update({
-                itk: {
-                    "type": data[itk]['type'],
-                    "description": data[itk]['description'],
-                    "sourc": data[itk]['sourc']
-                }
-            })
-        else:
-            GlobAttrsFilledECCO.update({itk: {"type": "TBD", "description": "TBD", "sourc": "TBD"}})
-
-    latex_lines = [
-        r'\begin{longtable}{|p{0.28\textwidth}|p{0.06\textwidth}|p{0.51\textwidth}|p{0.07\textwidth}|}',
-        r'\caption{' + rf'{tableCaption}' + r'}',
-        r'\label{tab:variable-attributes} \\ ',
-        r'\hline \endhead',
-        r'\hline \endfoot',
-        r'\rowcolor{blue!25} \textbf{Attribute Name} & \textbf{Format} & \textbf{Description} & \textbf{Source} \\ \hline',
-    ]
-
-    for i in list(GlobAttrsFilledECCO.keys()):
-        GAttrsNam     = i
-        GAFormat      = GlobAttrsFilledECCO[i]["type"]
-        GAdescription = GlobAttrsFilledECCO[i]["description"]
-        GASource      = GlobAttrsFilledECCO[i]["sourc"]
-        latex_lines.append(r'\rowcolor{cyan!25}')
-        latex_lines.append(
-            rf'{utils_general.sanitize(config_dict_static, GAttrsNam)} & {GAFormat} & '
-            rf'{utils_general.sanitize(config_dict_static, GAdescription)} & {GASource} \\ \hline'
-        )
-
-    latex_lines.append(r'\end{longtable}')
-    latex_lines.append(r"")
-
-    with open(saveTo + latexFilename, 'w') as output_file:
-        output_file.write('\n'.join(latex_lines))
-
-
-def get_Global_or_CoordsDimsVarsList(netCDFpath: str, jsonFileName: str, saveTo: str) -> None:
-    """
-    Collect unique global attribute names across a set of NetCDF files and save as JSON.
-
-    Useful for building a reference list of all attribute names that appear
-    across an ECCO dataset collection (geometry, grid, and 1-D data files).
-
-    :param netCDFpath: Path to a directory containing example NetCDF files.
-        All files in the directory are opened.
-    :type netCDFpath: str
-    :param jsonFileName: Filename for the output JSON file.
-    :type jsonFileName: str
-    :param saveTo: Directory where the JSON file should be saved.
-    :type saveTo: str
-    :returns: None
-    """
-    contentlist = sorted(os.listdir(path=netCDFpath))
-    GlobalAttrsCollect = []
-
-    for i in range(len(contentlist)):
-        dataset = xr.open_dataset(netCDFpath + contentlist[i])
-        GlobalAttrsCollect = GlobalAttrsCollect + list(dataset.attrs)
-
-    # Deduplicate and sort for a stable, human-readable output
-    GlobalAttrsCollect = sorted(list(set(GlobalAttrsCollect)))
-
-    with open((Path(saveTo) / jsonFileName), 'w') as output_file:
-        output_file.write(str(json.dumps(GlobalAttrsCollect)))
-
-
-def data_products(
-    base_dir: str,
-    config_dict_static: dict,
-    config_dict_user: dict,
-    granule_directory: str,
-) -> None:
-    """
-    Generate all LaTeX content for one granule directory and write it to a ``.tex`` file.
-
-    For each dataset group defined in the corresponding JSON groupings file,
-    this function:
-
-    1. Opens the matched NetCDF granule.
-    2. Writes an overview field table (coordinates + variables).
-    3. For each variable, writes a detailed CDL attribute table.
-    4. Generates (or reuses) a thumbnail plot figure.
-    5. Embeds the figure with a caption and label.
-
-    All output is accumulated and written to a single ``.tex`` file per granule
-    type / grid type combination, as specified in the config.
-
-    :param base_dir: Root directory of the project.
-    :type base_dir: str
-    :param config_dict_static: Configuration mapping. Must contain keys for JSON
-        groupings file paths, granule directories, image directories, output
-        ``.tex`` file paths, and section title strings.
-    :type config_dict_static: dict
-    :param granule_directory: Absolute path to the directory containing the
-        NetCDF granules to document. The last two path components are used to
-        infer granule type and grid type.
-    :type granule_directory: str
-    :param overwrite_switch: If ``True``, regenerate plot images even if they
-        already exist on disk.
-    :type overwrite_switch: bool
-    :returns: None
-    """
-    ecco_version_string = config_dict_user["ecco_version_string"]
-    latex_lines = []
-
-    # Infer granule type (e.g. "coordinate", "variable") and grid type
-    # (e.g. "native", "latlon", "1D") from the directory path structure
-    granule_type, grid_type = utils_general.get_granule_and_grid_types(granule_directory)
-    is_coord = granule_type == "coordinate"
-
-    granule_document_section_title = config_dict_static["table_section_titles"][f"{granule_type}_{grid_type}"]
-    granule_document_section_title = utils_general.sanitize(config_dict_static, granule_document_section_title)
-    latex_lines.append(r'\section{' + f'{granule_document_section_title}' + r'}')
-
-    json_groupings_filepath = Path(base_dir) / config_dict_static[f"groupings_{granule_type}_{grid_type}_json_file"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-    granule_directory       = Path(base_dir) / config_dict_static[f"{granule_type}_files_{grid_type}_dir"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-    image_directory         = Path(base_dir) / config_dict_static[f"figures_{granule_type}_{grid_type}_dir"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-
-
-    #Modify "filenames_conventions.tex" to reflect the coordinate granules currently being analyzed
-    if is_coord:
-        for root, dirs, files in os.walk(granule_directory):
-            for file in files:
-                if file.endswith(".nc"):
-                    filepath = Path(base_dir) / root / file
-                    append_to_filenames_conventions_file(base_dir, config_dict_static, config_dict_user, grid_type, filepath)
-
-
-    with open(json_groupings_filepath, 'r') as json_file:
-        list_of_json_dictionaries = json.load(json_file)
-
-    # Modify variable groupings by adding an "introduction" field for each variable dataset
-    if not is_coord:
-        list_of_json_dictionaries = utils_json.modify_json_add_product_field_to_groupings(list_of_json_dictionaries, grid_type)
-        list_of_json_dictionaries = utils_json.modify_json_add_introduction_field_to_groupings(list_of_json_dictionaries, str(json_groupings_filepath), config_dict_static, config_dict_user)
-
-        # Determine which granules exist locally, so only relevant groupings are used
-        all_granule_paths = [str(p) for p in (Path(base_dir) / config_dict_static["user_generated_granules_dir_relative"].format(ecco_version_string=config_dict_user["ecco_version_string"])).rglob('*.nc') if p.is_file()]
-        all_grid_granule_paths = [p for p in all_granule_paths if re.search(grid_type.replace('-','_?').replace('_','_?'), p)]
-        all_grid_granule_paths_megastring = ("_").join(all_grid_granule_paths)
-
-
-    # Each entry in the JSON groupings file corresponds to one document subsection
-    for json_dict in list_of_json_dictionaries:
-        granule_filename_truncated_stem = json_dict["filename"]
-
-        if not is_coord:
-            if granule_filename_truncated_stem not in all_grid_granule_paths_megastring:
-                #print(f"granule not present: {granule_filename_truncated_stem}({grid_type})")
-                continue
-
-        if search_and_extract(
-            granule_filename_truncated_stem,
-            granule_directory,
-            is_coord
-            ) is None:
-
-            print()
-            print()
-            print(grid_type)
-            print('the following file returned "None" from <search_and_extract>')
-            print(granule_filename_truncated_stem)
-            print()
-            print()
-         
+    lines = [r'\begin{longtable}{|p{0.95\textwidth}|}',
+             *static[f'example_table_first_latex_lines_{grid_type}'],
+             rf'\noindent granule: \hfill {_esc(settings, path.name)}\hfill\null \\',
+             r'\hline', r'dimensions: \\', r'\hline']
+    for dim, size in ds.sizes.items():
+        lines += row(f'{dim} = {size}', 1, 'YellowGreen')
+    lines += [r'\hline', r'coordinates: \\', r'\hline']
+    for name in ds.coords:
+        var = ds[name]
+        decl, *attr_lines = cdl_lines(var)
+        lines += row(decl, 1, 'Apricot')
+        lines += [l for a in attr_lines for l in row(a, 2, 'Apricot')]
+    lines += [r'\hline', r'data variables: \\', r'\hline']
+    for name in ds.data_vars:
+        var = ds[name]
+        if var.attrs.get('coverage_content_type') == 'coordinate':
             continue
-        else:
+        decl, *attr_lines = cdl_lines(var)
+        lines += row(decl, 1)
+        lines += [l for a in attr_lines for l in row(a, 2)]
+    lines.append(r'\end{longtable}')
 
-            #print(granule_filename_truncated_stem)
-
-            data_array_list, dataset = search_and_extract(
-                granule_filename_truncated_stem,
-                granule_directory,
-                is_coord
-            )
+    utils_general.write_latex_lines_to_file(lines, settings.path(f'example_{grid_type}_table_tex_file'))
+    log.info("Wrote example CDL table for %s (%s)", grid_type, path.name)
 
 
-        granule_filename_truncated_stem_formatted = utils_general.sanitize(config_dict_static, granule_filename_truncated_stem)
-        latex_lines.append(fr'\subsection{{{granule_filename_truncated_stem_formatted}}}')
-        latex_lines.append(fr"\subsubsection{{Overview}}")
-        latex_lines.append(r'\newp')
-        latex_lines.append(utils_general.sanitize(config_dict_static, json_dict["Introduction"]))
-        latex_lines.append(r"\\\\")
-
-        # Optional note field from the JSON groupings file
-        if "comment" in json_dict.keys():
-            latex_lines.append(utils_general.sanitize(config_dict_static, f"Note: {json_dict['comment']}"))
-            latex_lines.append(r"\\")
-
-        # Overview table listing all variables and coordinates
-        latex_lines.extend(fieldTable(config_dict_static, dataset, is_coord, grid_type))
-        latex_lines.append(r'\newp')
-
-        # One sub-subsection per variable: CDL table + thumbnail figure
-        for variable in data_array_list:
-            attributes_dict = extract_field_info(variable)
-
-            variable_name = attributes_dict['Variable Name']
-            variable_name_formatted = utils_general.sanitize(config_dict_static, variable_name)
-            variable_descriptor_string = f"{variable_name_formatted} ({grid_type})"
-
-            latex_lines.append(r'\pagebreak')
-            latex_lines.append(fr'\subsubsection{{{variable_descriptor_string}}}')
-
-            # Detailed CDL attribute table for this variable
-            dataVarTable = data_var_table(config_dict_static, variable_name, attributes_dict, granule_filename_truncated_stem, grid_type)
-            latex_lines.extend(dataVarTable)
-
-            overwrite_switch = config_dict_user['figure_generation_overwrite_switch']
-
-            # Generate (or retrieve cached) plot and embed as a figure
-            dataVarPlot = cdf_plotter.data_var_plot(config_dict_static, dataset, dataset[variable_name], image_directory, overwrite_switch)
-            latex_lines.append(r'\begin{figure}[H]')
-            latex_lines.append(r'\centering')
-            latex_lines.append(dataVarPlot)
-            latex_lines.append(fr'\caption{{{variable_descriptor_string}}}')
-            latex_lines.append(fr'\label{{tab:table-{granule_filename_truncated_stem}_{variable_name}-Plot}}')
-            latex_lines.append(r'\end{figure}')
-            latex_lines.append(r'\newpage')
-
-        # Write the accumulated lines to the section's .tex file after each grouping entry
-        granule_latex_output_file = Path(base_dir) / config_dict_static[f'{granule_type}_table_{grid_type}_tex_file'].format(ecco_version_string=config_dict_user["ecco_version_string"])
-
-        #print(granule_latex_output_file)
-
-        utils_general.write_latex_lines_to_file(latex_lines, granule_latex_output_file)
+def filename_convention_entries(settings: Settings, paths: list) -> list:
+    """Example-filename bullet points for the filenames-conventions section."""
+    lines = []
+    for path in paths:
+        with xr.open_dataset(path, decode_cf=False, decode_times=False, decode_coords=False) as ds:
+            summary = str(ds.attrs.get('summary', '')).strip()
+        first_sentence = summary.split('. ')[0].rstrip('.') + '.' if summary else MISSING
+        lines += [r'\par', _esc(settings, path.stem), r'\begin{itemize}',
+                  rf'    \item {_esc(settings, first_sentence)}', r'\end{itemize}']
+    return lines
 
 
-def get_word_width(word):
-    
-    fig, ax = plt.subplots()
-    # Set up LaTeX rendering environment
-    plt.rc('text', usetex=True)
-
-    # Measure width of the word in inches (convert to points by multiplying by 72)
-    text_obj = ax.text(0, 0, word, fontsize=12, fontfamily='serif')
-    renderer = fig.canvas.get_renderer()
-    bbox = text_obj.get_window_extent(renderer=renderer)
-
-    width_in_points = bbox.width
-    plt.close()
-    return width_in_points
-
-def hyphenate_shortnames(shortname_list):
-    # Bruce - hypthenated name hack to prevent spilling into adjacent columns
-    # Now that this is a function, these parameters should be arguments which are defined in a config file...
-
-    # Taking WILD stabs at how "wide" the column in question is
-    width_max = 180
-    #width_max = 190
-    starting_length_check = 10
-    
-    shortnames_hyphenated = []
-    for name in shortname_list:
-        if get_word_width(name) <= width_max:
-            shortnames_hyphenated.append(name)
-        else:
-            #print(f"{name} width: {get_word_width(name)}")
-            name_pieces = [] 
-            dex_start = 0
-            dex_end = starting_length_check
-            while True:
-                if get_word_width(name[dex_start:]) < width_max:
-                    name_pieces.append(name[dex_start:])
-                    break
-                while True:
-                    if get_word_width(name[dex_start:dex_end]) < width_max:
-                        dex_end += 1
-                    else:
-                        name_pieces.append(name[dex_start:dex_end])
-                        dex_start = dex_end
-                        dex_end += 1
-                        break
-
-            if len(name_pieces[-1]) == 0:
-                name_pieces = name_pieces[:-1]
-            shortnames_hyphenated.append(r"- \newline ".join(name_pieces))
-
-    return shortnames_hyphenated
+def write_filename_conventions(settings: Settings) -> None:
+    """Append example filenames (example granules + grid geometry files) to the conventions section."""
+    examples = [settings.example_granules[g] for g in settings.grid_types if g in settings.example_granules]
+    examples += [p for g in settings.grid_types for p in settings.granules_of('coordinate', g)]
+    target = settings.path('input_tex_filenames_conventions')
+    with open(target, 'a', encoding='utf-8') as f:
+        f.write('\n'.join(filename_convention_entries(settings, examples)) + '\n')
 
 
+# ---------------------------------------------------------------------------
+# Dataset sections
+# ---------------------------------------------------------------------------
 
+def match_granule(grouping_key: str, paths: list) -> Path | None:
+    """Granule whose product short name equals the grouping's ``filename`` key.
+
+    Exact matching avoids, e.g., ``OCEAN_3D_MOMENTUM_TEND_X`` capturing
+    ``OCEAN_3D_MOMENTUM_TEND_X_DISS``. When several granules share a product
+    (different dates), the alphabetically first is used.
+    """
+    for path in paths:
+        if utils_general.product_short_name(path.name) == grouping_key:
+            return path
+    for path in paths:  # legacy keys (e.g. "GRID_GEOMETRY_ECCO") were written as filename prefixes
+        if path.name.startswith(grouping_key):
+            return path
+    return None
+
+
+def write_section(settings: Settings, granule_type: str, grid_type: str) -> None:
+    """Generate the .tex section (and figures) for one (granule type, grid type) pair."""
+    is_coord = granule_type == 'coordinate'
+    paths = settings.granules_of(granule_type, grid_type)
+    groupings = utils_json.load_groupings(settings, granule_type, grid_type)
+    figure_dir = settings.path(f'figures_{granule_type}_{grid_type}_dir')
+    overwrite = settings.option('figure_generation_overwrite_switch')
+    section_title = settings.static['table_section_titles'][f'{granule_type}_{grid_type}']
+
+    lines = [rf'\section{{{_esc(settings, section_title)}}}']
+    matched = set()
+    for grouping in groupings:
+        key = grouping['filename']
+        path = match_granule(key, paths)
+        if path is None:
+            log.debug("Grouping '%s' (%s %s) has no granule; skipped.", key, grid_type, granule_type)
+            continue
+        matched.add(path)
+        ds = utils_general.open_granule(path)
+        product = utils_general.product_short_name(path.name) or key
+
+        lines += [
+            rf'\subsection{{{_esc(settings, key)}}}',
+            r'\subsubsection{Overview}',
+            r'\newp',
+            _esc(settings, grouping['Introduction']),
+            r'\par\medskip',
+        ]
+        if grouping.get('comment'):
+            lines += [_esc(settings, f"Note: {grouping['comment']}"), r'\par\medskip']
+        lines += field_table(settings, ds, key, grid_type,
+                             latex_text.label_key('tab', grid_type, granule_type, key, 'fields'))
+        lines.append(r'\newp')
+
+        for name in classify_variables(ds, is_coord):
+            var = ds[name]
+            heading = f"{_esc(settings, name)} ({grid_type})"
+            lines += [r'\pagebreak', rf'\subsubsection{{{heading}}}']
+            lines += variable_table(settings, var, key, grid_type,
+                                    latex_text.label_key('tab', grid_type, granule_type, key, name))
+            try:
+                figure = cdf_plotter.plot_variable(settings, ds, var, path.name, product, grid_type,
+                                                   figure_dir / product, overwrite)
+            except Exception:
+                log.exception("Plotting %s from %s failed; the figure is omitted.", name, path.name)
+                figure = None
+            if figure is not None:
+                lines += [
+                    r'\begin{figure}[H]', r'\centering',
+                    rf'\includegraphics[width=0.9\textwidth,height=0.75\textheight,keepaspectratio]'
+                    rf'{{{figure.relative_to(settings.path("output_figures_dir_relative")).as_posix()}}}',
+                    rf'\caption{{{heading}}}',
+                    rf"\label{{{latex_text.label_key('fig', grid_type, granule_type, key, name)}}}",
+                    r'\end{figure}',
+                ]
+            lines.append(r'\newpage')
+        log.info("  %-45s %d variables", key, len(classify_variables(ds, is_coord)))
+
+    for path in paths:
+        if path not in matched:
+            log.warning("Granule %s matches no entry in the %s %s groupings file; it is not documented.",
+                        path.name, grid_type, granule_type)
+
+    utils_general.write_latex_lines_to_file(lines, settings.path(f'{granule_type}_table_{grid_type}_tex_file'))

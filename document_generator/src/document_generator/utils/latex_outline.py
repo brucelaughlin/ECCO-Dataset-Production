@@ -1,103 +1,97 @@
+"""The pipeline steps: workspace setup, download, LaTeX/figure generation, and PDF compilation."""
+
+from __future__ import annotations
+
+import datetime
+import filecmp
+import logging
 import os
-import argparse
+import shutil
+import subprocess
 from pathlib import Path
-import sys
-import yaml
-base_dir = str(Path(__file__).parent.parent.parent.parent.resolve())
-sys.path.append(base_dir)
-import src.document_generator.utils.utils_general as utils_general
-import src.document_generator.utils.utils_json as utils_json
-import src.document_generator.utils.cdf_extract as cdf_extract
+
+from . import cdf_extract, utils_general, utils_json
+from .config import GRANULE_TYPES, GRID_TYPES, Settings
+
+log = logging.getLogger(__name__)
 
 
-def write_data_attributes_tables(base_dir: str, config_dict_static: dict, config_dict_user: dict) -> None:
-    """
-    Write all attribute and example variable tables to their respective ``.tex`` files.
+def init_workspace(settings: Settings) -> None:
+    """Create the version-specific directory tree and a ``granules_to_download.txt`` to edit."""
+    template = settings.root / settings.static['granules_url_list_template_file']
+    url_file = settings.path('granules_url_list_file_relative')
+    url_file.parent.mkdir(parents=True, exist_ok=True)
 
-    This is the first of two document-generation passes (the second is
-    :func:`write_datasets`). It handles:
+    if not url_file.is_file():
+        shutil.copy2(template, url_file)
+        log.info("Created %s; add the URLs of granules to download.", url_file)
+    elif filecmp.cmp(template, url_file, shallow=False):
+        log.info("%s is still the unedited template; leaving it in place.", url_file.name)
+    elif settings.option('url_list_overwrite_switch'):
+        stamp = datetime.datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
+        archived = url_file.with_stem(f'{url_file.stem}_movedOn_{stamp}')
+        url_file.rename(archived)
+        shutil.copy2(template, url_file)
+        log.info("Archived the previous URL list as %s and created a fresh %s.", archived.name, url_file.name)
+    else:
+        log.info("Keeping existing %s (set url_list_overwrite_switch to replace it).", url_file.name)
 
-    1. **Attribute tables** — global and variable attribute reference tables,
-       generated from JSON source files via
-       :func:`utils_json.write_attributes_tables_tex`.
-    2. **Example variable tables** — one CDL-style longtable per grid type
-       (native, latlon, 1D), generated from the example granule specified in
-       the config via :func:`cdf_extract.latex_example_netcdf`.
-
-    :param base_dir: Root directory of the project.
-    :type base_dir: str
-    :param config_dict_static: Configuration mapping. Must contain
-        ``'variable_files_native_dir'`` (used to locate the parent directory
-        of all variable granule directories) plus all keys required by
-        :func:`utils_json.write_attributes_tables_tex` and
-        :func:`cdf_extract.latex_example_netcdf`.
-    :type config_dict_static: dict
-    :param overwrite_switch: Passed through to downstream functions; if
-        ``True``, existing files are regenerated rather than skipped.
-    :type overwrite_switch: bool
-    :returns: None
-    """
-
-    # --- Step 1: Write global and variable attribute reference tables ---
-    utils_json.write_attributes_tables_tex(base_dir, config_dict_static, config_dict_user)
-
-    for grid_type in config_dict_user["grid_types_considered"]:
-        variable_files_dir = Path(base_dir) / config_dict_static[f"variable_files_{grid_type}_dir"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-        if variable_files_dir.exists():
-            granules_parent_directory = Path("/", *str(variable_files_dir).split("/")[:-config_dict_static["negative_steps_to_variable_granules_dir"]])
-            break
-
-    # Collect only leaf directories (those with no subdirectories); each leaf
-    # corresponds to one grid type (native, latlon, or 1D)
-    variable_granule_directories = [
-        root for root, dirs, files in os.walk(str(granules_parent_directory))
-        if not dirs
-    ]
-
-    # --- Step 2: Write one example CDL table per grid-type leaf directory ---
-    for granule_directory in variable_granule_directories:
-        granule_type, grid_type = utils_general.get_granule_and_grid_types(granule_directory)
-        cdf_extract.latex_example_netcdf(base_dir, config_dict_static, config_dict_user, grid_type)
-
-    # --- Step 3: Modify "filenames_conventions.tex" to reflect the example granules currently being analyzed ---
-    for grid_type in config_dict_user["grid_types_considered"]:
-        cdf_extract.append_to_filenames_conventions_file(base_dir, config_dict_static, config_dict_user, grid_type)
+    for granule_type in GRANULE_TYPES:
+        for grid in GRID_TYPES:
+            key = f'{granule_type}_files_{grid}_dir'
+            if key in settings.static:
+                settings.path(key).mkdir(parents=True, exist_ok=True)
+    log.info("Granule directories are ready under %s", settings.path('user_generated_granules_dir_relative'))
 
 
-def write_datasets(base_dir: str, config_dict_static: dict, config_dict_user: dict) -> None:
-    """
-    Write all dataset variable and coordinate tables to their ``.tex`` files.
+def build(settings: Settings) -> None:
+    """Generate every LaTeX fragment and figure needed to compile the compendium."""
+    utils_general.prepare_templates(settings)
 
-    Walks the granule parent directory to discover every leaf directory (one
-    per granule type × grid type combination), then calls
-    :func:`cdf_extract.data_products` for each, which generates the full set
-    of LaTeX sections, tables, and figures for that directory.
+    paths = [p for g in settings.grid_types for t in GRANULE_TYPES for p in settings.granules_of(t, g)]
+    utils_json.write_attribute_tables(settings, utils_json.collect_attributes(paths))
 
-    :param base_dir: Root directory of the project.
-    :type base_dir: str
-    :param config_dict_static: Configuration mapping. Must contain
-        ``'coordinate_files_native_dir'`` (used to locate the shared parent
-        directory of all granule directories) plus all keys required by
-        :func:`cdf_extract.data_products`.
-    :type config_dict_static: dict
-    :param overwrite_switch: If ``True``, plot images are regenerated even if
-        they already exist on disk.
-    :type overwrite_switch: bool
-    :returns: None
-    """
-    # Navigate two levels up from a <grid_type> coordinate dir to reach the
-    # common ancestor of all granule type / grid type directories
-    for grid_type in config_dict_user["grid_types_considered"]:
-        coordinate_files_dir = Path(base_dir) / config_dict_static[f"coordinate_files_{grid_type}_dir"].format(ecco_version_string=config_dict_user["ecco_version_string"])
-        if coordinate_files_dir.exists():
-            granules_parent_directory = Path("/", *str(coordinate_files_dir).split("/")[:-config_dict_static["negative_steps_to_variable_granules_dir"]])
-            break
-    
-    # Each leaf directory contains granules for one (type, grid) combination
-    granule_directories = [root for root, dirs, files in os.walk(str(granules_parent_directory)) if not dirs]
+    for grid in settings.grid_types:
+        if grid in settings.example_granules:
+            cdf_extract.example_cdl_table(settings, grid)
+    cdf_extract.write_filename_conventions(settings)
 
-    for granule_directory in granule_directories:
-        dir_path_string = ('/').join(granule_directory.split('/')[-config_dict_static['negative_steps_to_variable_granules_dir']:])
-        print(f"writing latex table and figure files for granules in the {dir_path_string} directory")
-        cdf_extract.data_products(base_dir, config_dict_static, config_dict_user, granule_directory)
+    for granule_type, grid in settings.active_sections():
+        log.info("Writing %s %s section", grid, granule_type)
+        cdf_extract.write_section(settings, granule_type, grid)
 
+
+def compile_pdf(settings: Settings) -> Path:
+    """Run pdflatex (``num_pdflatex_calls`` passes). Raises RuntimeError on failure."""
+    if shutil.which('pdflatex') is None:
+        raise RuntimeError("pdflatex was not found on PATH; install a TeX distribution (TeX Live, MacTeX, MiKTeX).")
+    main_tex = settings.path('compendium_tex_filepath')
+    if not main_tex.is_file():
+        raise RuntimeError(f"{main_tex} not found; run the build step first.")
+
+    out_dir = settings.root / settings.static['final_compendium_files_dir']
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jobname = settings.static['compendium_pdf_name'].format(ecco_version_string=settings.version)
+    search_path = [settings.path('input_tex_dir_relative'), settings.path('output_component_tex_dir_relative'),
+                   settings.root / settings.static['universal_figures_dir'], settings.path('output_figures_dir_relative')]
+    env = dict(os.environ, TEXINPUTS=os.pathsep.join(str(p) for p in search_path) + os.pathsep)
+
+    passes = max(1, int(settings.option('num_pdflatex_calls')))
+    for n in range(1, passes + 1):
+        log.info("pdflatex pass %d/%d", n, passes)
+        result = subprocess.run(
+            ['pdflatex', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error',
+             f'-jobname={jobname}', f'-output-directory={out_dir}', str(main_tex)],
+            cwd=main_tex.parent, env=env, capture_output=True, text=True, errors='replace')
+        if result.returncode != 0:
+            errors = [line for line in result.stdout.splitlines() if line.startswith('!') or ':' in line and ' error' in line.lower()]
+            raise RuntimeError("pdflatex failed:\n  " + '\n  '.join(errors[-10:] or result.stdout.splitlines()[-20:])
+                               + f"\nFull log: {out_dir / (jobname + '.log')}")
+
+    pdf = out_dir / f'{jobname}.pdf'
+    log_text = (out_dir / f'{jobname}.log').read_text(errors='replace')
+    for warning in ('multiply defined', 'There were undefined references', 'Rerun to get'):
+        if warning in log_text:
+            log.warning("LaTeX reported '%s'; see %s", warning, out_dir / f'{jobname}.log')
+    log.info("Compendium written to %s", pdf)
+    return pdf
