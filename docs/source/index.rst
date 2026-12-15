@@ -23,6 +23,8 @@ hosted by the Physical Oceanography Distributed Active Archive Center
 The following sections describe how to install, configure, and run the
 ECCO Dataset Production toolset in both local and cloud compute modes.
 
+Source code, issues, and pull requests: `GitHub repository`_.
+
 .. toctree::
    :maxdepth: 2
    :caption: Contents:
